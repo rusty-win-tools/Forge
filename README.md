@@ -1,0 +1,124 @@
+![Rusty Forge](docs/images/banner.svg)
+
+# Forge
+
+Compare captured build timings on Windows. Forge reads reports and logs, not projects. It does not invoke a compiler, run repository scripts, evaluate HTML or JavaScript, contact a service, or look up commits.
+
+[Download the latest Windows build](https://github.com/rusty-win-tools/Forge/releases/latest) for x64 or ARM64, extract it and open `Forge.exe`. Neither the original build tools nor an account are needed to analyze reports.
+
+## Daily workflow
+
+1. Drop files onto Forge, choose **Import files**, or use **Import** to paste timing text. Use one build per native log. CSV, JSON and exported histories may contain several runs.
+2. Check the preview, give each run a unique ID and optionally enter a commit, branch or CI revision. Use the run selector to edit each item in a batch. File stems or report identifiers are suggestions. **Save** adds the whole batch; conflicts never replace old runs.
+3. **History** plots overall time in import order, not commit date. Filter the chart and table by run ID, commit or tool. Select a point or a row for the current build. Choose a baseline from the other selector; **Swap** reverses direction. Missing data leaves gaps. Use **Steps** to inspect duration, call count and first start, then select a step to trace just that measurement across runs.
+4. **Compare** shows overall and per-step deltas. Adjust both regression thresholds, show only regressions or switch between impact and input order. Hover a row for the full name and values. The units selector changes the display, not the underlying measurements.
+5. Export all runs as re-importable JSON before pruning. **Remove current** requires confirmation and only changes local history. Existing export files are never overwritten.
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+O | Open timing files |
+| Ctrl+I | Open the paste/import page |
+| Ctrl+F / Esc | Focus / clear a visible filter |
+| Ctrl+S | Export all saved runs |
+| Ctrl+B | Toggle the sidebar; theme control is at the bottom |
+
+## Try a comparison without running a build
+
+Paste this CSV into **Import**, press **Preview text**, then **Save all 2 runs**. Select `r42` as baseline and `r43` as current. Overall time changes from 1.80 s to 2.68 s (+880 ms). With the default gates the earliest regression is `resolve, deps` at 0 ms, not `compile`, which adds the most time.
+
+```csv
+run,commit,step,duration,unit,start,total_ms
+r42,104ab3,compile,1.2,s,0.42,1800
+r42,104ab3,"resolve, deps",200,ms,0,
+r42,104ab3,check,0,ms,45,
+r42,104ab3,retired,90,ms,1700,
+r43,67d8cf,compile,2050,ms,490,2680
+r43,67d8cf,"resolve, deps",350,ms,0,
+r43,67d8cf,check,120,ms,120,
+r43,67d8cf,link,95,ms,2550,
+```
+
+CSV and tab-separated input require `step` and `duration` (or `duration_ms` / `duration_s`). `run`, `commit`, `unit`, `start`, `total` and `calls` are optional. Repeat the run ID on every row. An explicit overall time may appear once or match across rows. Start is an offset from the build's beginning. Numeric values default to milliseconds; `_ms` and `_s` columns set an explicit default. Values with units such as `250us`, `1.3s`, `2m 5s`, `3h` or `00:00:02.15` also work. Use a decimal point, not thousands separators.
+
+Structured JSON uses the same measurements. Supply a run object or wrap multiple objects in `{"runs":[...]}`. A step can override the run's unit:
+
+```json
+{
+  "run": "nightly-18",
+  "commit": "c25be6",
+  "unit": "s",
+  "total": 2.5,
+  "steps": [
+    {"name": "compile", "duration": 1.6, "start": 0.2},
+    {"name": "link", "duration_ms": 420, "start_ms": 1910}
+  ]
+}
+```
+
+## Native report examples
+
+These are inputs, not commands for Forge to run. Collect output from a trusted build that you already perform. Each example below can also be pasted separately.
+
+### Rust / Cargo
+
+Use `target\cargo-timings\cargo-timing.html` from `cargo build --timings` or the timestamped equivalent. Forge deserializes the JSON `UNIT_DATA` array and reads the reported total. Cargo unit durations and starts are seconds. It also accepts line-delimited Cargo `timing-info` events containing target names and durations. A plain `Finished … target(s) in …` line gives only a total; ordinary `Compiling` lines contain no durations.
+
+```html
+<table><tr><td>Total time:</td><td>3.5s</td></tr></table>
+<script>
+const UNIT_DATA = [
+  {"i":0,"name":"canvas","version":"0.2.1","target":"","start":0.04,"duration":1.25},
+  {"i":1,"name":"editor","version":"1.1.0","target":" editor \"bin\"","start":1.3,"duration":2.1}
+];
+</script>
+```
+
+### .NET / MSBuild
+
+Use an English text console log with `-clp:PerformanceSummary` (disable the terminal logger with `--tl:off` on supporting .NET versions). Binary `.binlog` files are not parsed. Project evaluation, project, target and task groups remain separate. Project paths use the last component. Selected .NET terminal `succeeded (…s)` records and `Build succeeded in …s` totals also work.
+
+```text
+Target Performance Summary:
+       16 ms  ResolveReferences                         1 calls
+      841 ms  CoreCompile                               1 calls
+Task Performance Summary:
+        6 ms  Copy                                      4 calls
+      827 ms  Csc                                       1 calls
+Time Elapsed 00:00:01.51
+```
+
+### Node / npm
+
+Choose the `*-timing.json` generated by npm's `--timing` option in its configured log directory. Timers are in milliseconds. The `npm` timer is overall; unfinished timers are ignored. Earlier `npm timing command:run Completed in 1323ms` and numbered debug lines also work. Forge recognizes typical Vite `✓ built in …`, webpack compile and esbuild completion lines.
+
+```json
+{
+  "metadata": {"id":"npm-build-8", "version":"10.9.0"},
+  "timers": {"npm:load":12, "command:run":1323, "npm":1384},
+  "unfinishedTimers": {}
+}
+```
+
+## Reading the numbers
+
+- Forge stores milliseconds. **Reported** uses the tool's total; **last step end** is an estimate when all start offsets are available. Without either, CSV/JSON show a **step sum** (only suitable for sequential work). Nested npm and MSBuild timers or parallel Cargo units are never automatically summed into wall time. Missing totals are shown as `—`.
+- Step names match exactly. Repeated names within a run combine durations and call counts and retain the earliest known start when every occurrence is timed. Cargo keys include the target suffix, not the crate version. Project file names, repeated versions and other identical labels can therefore combine; provide distinct structured names when needed.
+- Change is current minus baseline. A shared step is a regression when it increases by **both** the relative gate (default 10%) and absolute gate (100 ms). Growth from zero uses the absolute gate and displays `from 0`. New or missing steps are not silently treated as zero. **Earliest** uses the smallest current start among regressions. Without starts, Forge shows the first listed regression, not a claim about execution order. Compare equivalent hardware, profiles and cache states.
+
+## Local data and limits
+
+History, selected IDs, thresholds, display settings, appearance and a session lock live in `%LOCALAPPDATA%\Forge`. Raw reports, HTML, npm commands and pasted text are not saved. Labels and timer names can contain paths or project details; check them before sharing an export. If `history.json` cannot be read, Forge blocks changes. Preserve the file before repairing or moving it aside and retrying.
+
+Use UTF-8 or BOM-marked UTF-16 text. Limits: 16 files per batch, 32 MiB per file, 64 MiB per batch, 1 MiB pasted text, 20,000 step rows per run, 500 saved runs, 100,000 saved steps and 32 MiB of history. Use a performance summary instead of an oversized diagnostic log. Unsupported/localized log lines are skipped; check the preview. Invalid structured records, ambiguous mixed-tool logs and conflicting totals reject the import.
+
+## Build and test
+
+Use stable Rust for Windows MSVC, Visual Studio C++ Build Tools and a Windows SDK with the resource compiler. Forge uses the vendored `pulse_ui` (eframe/egui), `rfd`, `csv`, `regex`, `serde` and `serde_json`.
+
+```powershell
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings
+.\release.ps1
+```
+
+Tests exercise realistic Cargo HTML/events, UTF-16 MSBuild summaries, npm JSON/debug lines, Node tool output, structured timing records, regression ordering, history persistence and safe export with isolated local fixtures.
