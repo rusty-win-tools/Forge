@@ -117,13 +117,14 @@ public sealed partial class MainWindow
             var text = new TextBox
             {
                 PlaceholderText = "Paste a timing report, or CSV with step and duration_ms columns…",
-                AcceptsReturn = true, Text = paste, Height = 284, TextWrapping = TextWrapping.Wrap,
+                AcceptsReturn = true, Text = paste, TextWrapping = TextWrapping.Wrap,
                 IsTextPredictionEnabled = false, IsSpellCheckEnabled = false,
                 FontFamily = new FontFamily("Cascadia Mono, Consolas")
             };
+            FitToPage(ImportPage, text, .5, 225, 690);
             AutomationProperties.SetName(text, "Pasted timing input");
-            var size = Caption("");
-            void Update() => size.Text = $"{Encoding.UTF8.GetByteCount(paste):N0} UTF-8 bytes  ·  1 MiB paste limit";
+            var size = RustyUi.Cell("", numeric: true, muted: true);
+            void Update() => size.Text = $"{Encoding.UTF8.GetByteCount(paste):N0} UTF-8 bytes / 1 MiB";
             text.BeforeTextChanging += (_, args) =>
             {
                 if (Encoding.UTF8.GetByteCount(args.NewText) <= 1024 * 1024 && !args.NewText.Contains('\0')) return;
@@ -133,16 +134,7 @@ public sealed partial class MainWindow
             text.TextChanging += (_, _) => { paste = text.Text; Update(); };
             Update();
             var preview = ActionButton("Preview text", () => PreviewAsync(new { op = "preview", text = paste }, fromPaste: true), true);
-            panel.Children.Add(Card(new StackPanel { Spacing = 10, Children =
-            {
-                Heading("Captured build reports"),
-                Note("Choose or drop up to 16 UTF-8 or BOM-marked UTF-16 reports. Maximum 32 MiB per file and 64 MiB per batch. Forge reads timings without evaluating HTML or running tools."),
-                ActionButton("Choose files…", ChooseFilesAsync)
-            }}));
-            panel.Children.Add(Heading("Paste timing text"));
-            panel.Children.Add(Note("Cargo timings, MSBuild PerformanceSummary, npm timers, JSON, CSV or TSV. Only reviewed runs are saved. Raw input stays in memory."));
-            panel.Children.Add(text);
-            panel.Children.Add(Row(preview, size, ActionButton("Clear", async () =>
+            var clear = ActionButton("Clear", async () =>
             {
                 if (paste.Length != 0 && await ConfirmAsync("Discard pasted text?", "This also clears the editor undo history.", "Discard"))
                 {
@@ -150,8 +142,26 @@ public sealed partial class MainWindow
                     pasteWorkspace = null;
                     await RenderAsync(ImportPage);
                 }
-            })));
-            panel.Children.Add(ImportGuide());
+            });
+            var files = new StackPanel { Spacing = 12, Children =
+            {
+                Card(new StackPanel { Spacing = 10, Children =
+                {
+                    Heading("Captured build reports"),
+                    Note("Choose or drop up to 16 UTF-8 or BOM-marked UTF-16 reports. Forge reads timings without evaluating HTML or running tools."),
+                    RustyUi.Cells((RustyUi.Cell("Per file", muted: true), 1), (RustyUi.Cell("32 MiB", numeric: true), 1)),
+                    RustyUi.Cells((RustyUi.Cell("Per batch", muted: true), 1), (RustyUi.Cell("64 MiB", numeric: true), 1)),
+                    ActionButton("Choose files…", ChooseFilesAsync)
+                }}),
+                ImportGuide()
+            }};
+            var editor = Card(new StackPanel { Spacing = 10, Children =
+            {
+                Row(Heading("Paste timings"), size, new Grid()),
+                Note("Paste Cargo, MSBuild or npm timings, JSON, CSV or TSV. Only reviewed runs are saved. Raw input stays in memory."),
+                text, RustyUi.Toolbar(preview, clear)
+            }});
+            panel.Children.Add(RustyUi.Pair(files, editor, 735, .7));
             return;
         }
         var choose = new ComboBox
@@ -168,12 +178,14 @@ public sealed partial class MainWindow
             await GuardAsync(() => RenderAsync(ImportPage));
         };
         var label = edits[reviewIndex];
-        var id = new TextBox { Header = "Unique run ID", Text = label.Id, MaxLength = 160 };
-        var revision = new TextBox { Header = "Commit, branch or CI revision (optional)", Text = label.Commit, MaxLength = 160 };
-        panel.Children.Add(Heading($"Review {batch.Runs.Length:N0} incoming runs"));
-        panel.Children.Add(choose);
-        panel.Children.Add(Note(batch.Origins[reviewIndex]));
-        panel.Children.Add(Columns((1, id), (1.25, revision)));
+        var id = new TextBox { Header = "Unique run ID", Text = label.Id, MaxLength = 160, IsSpellCheckEnabled = false };
+        var revision = new TextBox { Header = "Revision (optional)", PlaceholderText = "Commit, branch or CI revision",
+            Text = label.Commit, MaxLength = 160, IsSpellCheckEnabled = false };
+        AutomationProperties.SetName(revision, "Commit, branch or CI revision (optional)");
+        var origin = RustyUi.Cell(batch.Origins[reviewIndex], muted: true);
+        origin.IsTextSelectionEnabled = true;
+        panel.Children.Add(Row(Heading("Review timings"), origin, RustyUi.Badge($"{reviewIndex + 1:N0} of {batch.Runs.Length:N0}")));
+        panel.Children.Add(RustyUi.Pair(choose, RustyUi.Pair(id, revision, 465, .85), 760, .54));
         var save = ActionButton(batch.Runs.Length == 1 ? "Save run" : $"Save all {batch.Runs.Length:N0} runs", () => SaveBatchAsync(batch), true);
         var warning = new InfoBar { IsClosable = false, Severity = InfoBarSeverity.Warning };
         int request = 0;
@@ -193,7 +205,7 @@ public sealed partial class MainWindow
         id.TextChanging += async (_, _) => { label.Id = id.Text; await GuardAsync(() => ValidateAsync(true)); };
         revision.TextChanging += async (_, _) => { label.Commit = revision.Text; await GuardAsync(() => ValidateAsync(true)); };
         panel.Children.Add(warning);
-        panel.Children.Add(Strip(save,
+        panel.Children.Add(RustyUi.Toolbar(save,
             ActionButton("Discard batch", async () =>
             {
                 if (!await ConfirmAsync("Discard the pending batch?", "This removes the preview and edited labels, not the original reports.", "Discard")) return;
@@ -233,7 +245,7 @@ public sealed partial class MainWindow
         Array.Clear(offsets);
         Array.Fill(queries, "");
         GoTo(HistoryPage);
-        Notify(history.Warning ?? $"Added {batch.Runs.Length:N0} runs to preview history.",
+        Notify(history.Warning ?? (batch.Runs.Length == 1 ? "Added one run to history." : $"Added {batch.Runs.Length:N0} runs to history."),
             history.Warning == null ? InfoBarSeverity.Success : InfoBarSeverity.Warning);
     });
 }
