@@ -20,6 +20,7 @@ public sealed partial class MainWindow
     private sealed record Measurements(BuildInfo Run, int Count, Step[] Rows, double Peak);
     private sealed record Change(string Name, string Before, string Now, string Delta, string Percent, string Status, string Start);
     private sealed record Diff(Totals Totals, int Regressions, string? First, string? FirstStep, bool Mixed, int Count, Change[] Rows);
+    private sealed record TimingColumn(string Title, double Weight, bool Numeric = false, int CompactUnder = -1);
 
     private const int HistoryPage = 0, ComparePage = 1, StepsPage = 2, ImportPage = 3;
     private static readonly JsonSerializerOptions ForgeJson = new(JsonSerializerDefaults.Web);
@@ -48,7 +49,7 @@ public sealed partial class MainWindow
         };
         var add = ActionButton("Import timings", () => NavigateAsync(ImportPage), true);
         var reload = ActionButton("Reload", () => ChangeAsync(new { op = "reload" }));
-        AddPage("History", "\uE9D2", pages[HistoryPage], () => RenderAsync(HistoryPage), Strip(reload, add));
+        AddPage("History", "\uE9D2", pages[HistoryPage], () => RenderAsync(HistoryPage), RustyUi.Toolbar(reload, add));
         AddPage("Compare", "\uE8AB", pages[ComparePage], () => RenderAsync(ComparePage));
         AddPage("Steps", "\uE8FD", pages[StepsPage], () => RenderAsync(StepsPage));
         AddPage("Import", "\uE8B5", pages[ImportPage], () => RenderAsync(ImportPage));
@@ -108,12 +109,11 @@ public sealed partial class MainWindow
             if (page == ImportPage) await ShowImportAsync(body);
             else if (state.Runs.Length == 0 || (page == ComparePage && state.Runs.Length < 2))
             {
-                body.Children.Add(Card(new StackPanel { Spacing = 12, Children =
-                {
-                    Heading(state.Runs.Length == 0 ? "Where did the build slow down?" : "Add a second build to compare"),
-                    Note("Import captured Cargo timings, MSBuild performance summaries, npm timers or structured CSV, TSV and JSON. Forge never runs builds or executes a report."),
-                    Strip(ActionButton("Choose reports…", ChooseFilesAsync, true), ActionButton("Paste timings", () => NavigateAsync(ImportPage)))
-                }}));
+                body.Children.Add(state.Runs.Length == 0
+                    ? RustyUi.Empty("\uE9D2", "No saved timings yet", "Choose or drop a timing report, or paste captured output. Forge reads the data locally without running the build.")
+                    : RustyUi.Empty("\uE8AB", "Add a second build to compare", $"Only {state.Current} is saved. Import another run to compare overall and per-step timings."));
+                body.Children.Add(RustyUi.Toolbar(ActionButton("Choose reports…", ChooseFilesAsync, true),
+                    ActionButton("Paste timings", () => NavigateAsync(ImportPage))));
                 body.Children.Add(ImportGuide());
             }
             else
@@ -143,32 +143,37 @@ public sealed partial class MainWindow
     {
         var note = Caption(text);
         note.TextWrapping = TextWrapping.Wrap;
+        note.VerticalAlignment = VerticalAlignment.Center;
         return note;
     }
 
-    private static StackPanel Strip(params FrameworkElement[] children)
+    private static Grid WithAction(FrameworkElement field, FrameworkElement action)
     {
-        var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        foreach (var child in children) line.Children.Add(child);
-        return line;
+        var grid = RustyUi.Cells((field, 1), (action, 1));
+        grid.ColumnDefinitions[1].Width = GridLength.Auto;
+        return grid;
     }
 
-    private static Grid Columns(params (double Width, FrameworkElement Child)[] columns)
+    private void FitToPage(int page, Control control, double fraction, double minimum, double maximum)
     {
-        var grid = new Grid { ColumnSpacing = 12 };
-        foreach (var (width, item) in columns)
+        var viewport = pages[page];
+        void Resize()
         {
-            Grid.SetColumn(item, grid.ColumnDefinitions.Count);
-            grid.ColumnDefinitions.Add(new() { Width = width == 0 ? GridLength.Auto : new GridLength(width, GridUnitType.Star) });
-            grid.Children.Add(item);
+            double height = Math.Clamp(viewport.ActualHeight * fraction, minimum, maximum);
+            if (control is ListView) control.MaxHeight = height;
+            else control.Height = height;
         }
-        return grid;
+        void Fit(object sender, SizeChangedEventArgs args) => Resize();
+        control.Loaded += (_, _) => { viewport.SizeChanged += Fit; Resize(); };
+        control.Unloaded += (_, _) => viewport.SizeChanged -= Fit;
+        Resize();
     }
 
     private static ComboBox Options(string label, string[] values, string selected)
     {
         var box = new ComboBox { Header = label, ItemsSource = values, SelectedItem = selected, HorizontalAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(box, label);
+        ToolTipService.SetToolTip(box, selected);
         return box;
     }
 
@@ -181,7 +186,7 @@ public sealed partial class MainWindow
         var current = Options("Current", ids, state.Current);
         var swap = ActionButton("Swap", () => SelectAsync(state.Baseline));
         swap.VerticalAlignment = VerticalAlignment.Bottom;
-        baseline.IsEnabled = swap.IsEnabled = ids.Length > 1;
+        ToolTipService.SetToolTip(swap, "Swap the baseline and current run");
         var units = Options("Units", state.Units, state.Unit);
         units.Width = 96;
         baseline.SelectionChanged += async (_, _) =>
@@ -197,13 +202,25 @@ public sealed partial class MainWindow
             if (units.SelectedItem is string unit && unit != state.Unit)
                 await GuardAsync(() => ChangeAsync(new { op = "settings", unit, percent = state.Percent, minMs = state.MinMs }));
         };
-        return Columns((1, baseline), (0, swap), (1, current), (0, units));
+        var currentRun = WithAction(current, units);
+        return ids.Length == 1 ? currentRun : RustyUi.Pair(WithAction(baseline, swap), currentRun, 610);
     }
 
-    private static Grid TotalCards(Totals totals)
+    private static Grid TotalCards(History state, Totals totals, bool step = false)
     {
-        static Border Metric(string label, string value) => Card(new StackPanel { Spacing = 4, Children = { Caption(label), Heading(value) } });
-        return Columns((1, Metric("Baseline", totals.Before)), (1, Metric("Current", totals.Now)), (1.4, Metric("Change", totals.Delta)));
+        var current = state.Runs.First(run => run.Id == state.Current);
+        if (state.Runs.Length == 1)
+            return RustyUi.Pair(RustyUi.Metric(step ? "Step duration" : "Build duration", totals.Now),
+                RustyUi.Metric("Recorded steps", $"{current.Steps:N0}", $"{current.Source}  ·  {current.Basis}"), 430);
+        var baseline = state.Runs.First(run => run.Id == state.Baseline);
+        string[] change = totals.Delta.Split('·', 2, StringSplitOptions.TrimEntries);
+        string Source(BuildInfo run) => step ? run.Source : $"{run.Source}  ·  {run.Basis}";
+        return RustyUi.Tiles(new FrameworkElement[]
+        {
+            RustyUi.Metric("Baseline duration", totals.Before, Source(baseline)),
+            RustyUi.Metric("Current duration", totals.Now, Source(current)),
+            RustyUi.Metric(step ? "Step change" : "Overall change", change[0], change.ElementAtOrDefault(1))
+        }, 205, 3);
     }
 
     private Grid Search<T>(int page, string hint, Func<Task<T>> read, Action<T> show)
@@ -234,46 +251,85 @@ public sealed partial class MainWindow
         return Row(new FontIcon { Glyph = "\uE721", FontSize = 15 }, search, ActionButton("Apply filter", () => Apply(false)));
     }
 
-    private ListView Table(string name, string[] headers, double[] widths,
-        IEnumerable<(string Key, string[] Values)> rows, Func<string, Task> choose,
+    private FrameworkElement Table(int page, string name, TimingColumn[] columns,
+        IEnumerable<(string Key, string[] Values)> rows, Func<string, Task>? choose,
         IReadOnlyDictionary<string, double>? shares = null)
     {
-        Grid Cells(string[] values, bool header)
+        var lines = new List<Grid>();
+        Grid Line(string[] values, string? key = null)
         {
-            var cells = Columns(values.Select((v, index) => (widths[index], (FrameworkElement)(header ? Caption(v) : new TextBlock
+            bool header = key == null;
+            var fields = new (FrameworkElement Element, double Weight)[columns.Length];
+            for (int i = 0; i < columns.Length; i++)
             {
-                Text = string.IsNullOrWhiteSpace(v) ? "—" : v, TextTrimming = TextTrimming.CharacterEllipsis
-            }))).ToArray());
-            cells.Margin = header ? new(10, 4, 10, 6) : new(0, 6, 0, 6);
-            ToolTipService.SetToolTip(cells, string.Join("\n", headers.Zip(values, (h, v) => $"{h}: {v}")));
-            AutomationProperties.SetName(cells, string.Join(", ", values));
-            return cells;
-        }
-        var list = new ListView { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true, Header = Cells(headers, true), MaxHeight = 320 };
-        AutomationProperties.SetName(list, name);
-        foreach (var (key, values) in rows)
-        {
-            var row = Cells(values, false);
-            row.Tag = key;
-            if (shares != null && shares.TryGetValue(key, out double share))
-            {
-                var bar = new ProgressBar
+                var column = columns[i];
+                var value = string.IsNullOrWhiteSpace(values[i]) ? "—" : values[i];
+                var cell = RustyUi.Cell(value, column.Numeric, header || column.Title is "Revision" or "Basis" || value == "—");
+                if (!header && (column.Title == "Role" && value == "Current" || column.Title == "Result" && value == "Regression"))
+                    cell.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                FrameworkElement field = cell;
+                if (i == 0 && key != null && shares != null && shares.TryGetValue(key, out double share))
                 {
-                    Maximum = 1, Value = share, IsHitTestVisible = false,
-                    VerticalAlignment = VerticalAlignment.Bottom, Margin = new(0, 0, 0, -5)
-                };
-                Grid.SetColumnSpan(bar, widths.Length);
-                AutomationProperties.SetName(bar, "Duration relative to the longest matching step");
-                row.Children.Add(bar);
+                    var bar = new ProgressBar { Maximum = 1, Value = share, IsHitTestVisible = false, Height = 4 };
+                    AutomationProperties.SetName(bar, "Duration relative to the longest matching step");
+                    field = new StackPanel { Spacing = 4, Children = { cell, bar } };
+                }
+                fields[i] = (field, column.Weight);
             }
-            list.Items.Add(row);
+            var row = RustyUi.Cells(fields);
+            row.Tag = key;
+            row.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            row.RowDefinitions.Add(new() { Height = GridLength.Auto });
+            if (!header)
+            {
+                string description = string.Join("\n", columns.Zip(values, (c, v) => $"{c.Title}: {v}"));
+                ToolTipService.SetToolTip(row, description);
+                AutomationProperties.SetName(row, description);
+            }
+            lines.Add(row);
+            return row;
         }
+        var header = RustyUi.Inset(Line(columns.Select(c => c.Title).ToArray()));
+        header.Padding = new(12, 6, 14, 6);
+        var list = new ListView
+        {
+            SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = choose != null,
+            ItemContainerStyle = StyleFor("ResultItem")
+        };
+        FitToPage(page, list, page == HistoryPage ? .5 : .68, 235, 760);
+        AutomationProperties.SetName(list, name);
+        foreach (var (key, values) in rows) list.Items.Add(Line(values, key));
         list.ItemClick += async (_, e) =>
         {
-            if (e.ClickedItem is FrameworkElement { Tag: string key })
+            if (choose != null && e.ClickedItem is FrameworkElement { Tag: string key })
                 await GuardAsync(() => choose(key));
         };
-        return list;
+        var table = new StackPanel { Spacing = 3, Children = { header, list } };
+        var paired = columns.Select(c => c.CompactUnder).Where(i => i >= 0).ToHashSet();
+        bool compact = false;
+        void Fit(double width)
+        {
+            bool stack = width < (columns.Length > 4 ? 850 : 520);
+            if (compact == stack || paired.Count == 0) return;
+            compact = stack;
+            foreach (var row in lines)
+            {
+                row.RowSpacing = compact ? 3 : 0;
+                row.ColumnSpacing = compact ? 8 : 12;
+                for (int i = 0; i < columns.Length; i++)
+                {
+                    bool second = compact && columns[i].CompactUnder >= 0;
+                    var cell = (FrameworkElement)row.Children[i];
+                    Grid.SetColumn(cell, second ? columns[i].CompactUnder : i);
+                    Grid.SetRow(cell, second ? 1 : 0);
+                    Grid.SetRowSpan(cell, compact && !second && !paired.Contains(i) ? 2 : 1);
+                    row.ColumnDefinitions[i].Width = second ? new GridLength(0) : new GridLength(columns[i].Weight, GridUnitType.Star);
+                }
+            }
+        }
+        table.SizeChanged += (_, e) => Fit(e.NewSize.Width);
+        Fit(pages[page].ActualWidth);
+        return table;
     }
 
     private Grid Pager(int page, int rows, int count)
@@ -287,6 +343,7 @@ public sealed partial class MainWindow
         }
         var range = Caption(count == 0 ? "Nothing matches this filter." : $"{offset + 1:N0}–{offset + rows:N0} of {count:N0}");
         range.VerticalAlignment = VerticalAlignment.Center;
+        range.HorizontalAlignment = HorizontalAlignment.Center;
         return Row(Move("Previous", Math.Max(0, offset - 64), offset > 0), range, Move("Next", offset + rows, offset + rows < count));
     }
 
@@ -294,32 +351,40 @@ public sealed partial class MainWindow
     {
         Task<Timeline> Read() => ReadReportAsync<Timeline>(new { op = "trend", step = metric, query = queries[HistoryPage] });
         var trend = await Read();
-        panel.Children.Add(TotalCards(trend.Totals));
-        var chart = new StackPanel { Spacing = 6 };
-        var title = Label(metric ?? "Overall build time");
+        panel.Children.Add(TotalCards(state, trend.Totals, metric != null));
+        var chart = new StackPanel { Spacing = 8 };
+        var title = Heading(metric ?? "Overall build time");
+        title.TextWrapping = TextWrapping.Wrap;
         ToolTipService.SetToolTip(title, title.Text);
         if (metric == null) chart.Children.Add(title);
-        else chart.Children.Add(Row(Caption("Step"), title, ActionButton("All build totals", () => { metric = null; return RenderAsync(HistoryPage); })));
+        else chart.Children.Add(Row(RustyUi.Badge("Step"), title, ActionButton("All build totals", () => { metric = null; return RenderAsync(HistoryPage); })));
         var plot = new ContentControl { HorizontalContentAlignment = HorizontalAlignment.Stretch };
         chart.Children.Add(plot);
+        chart.Children.Add(Note("Oldest to newest import  ·  Ring: baseline  ·  Large dot: current  ·  Gaps: no measurement. Select a point or row to change the current run."));
         if (metric == null && state.Runs.Any(run => run.Basis != "reported"))
             chart.Children.Add(Note("Some overall durations are estimated or missing. Check each run’s timing basis before comparing."));
-        chart.Children.Add(Note("Oldest to newest import. The ring marks the baseline and the large dot marks the current run. Choose a point or row to change the current run. Missing measurements leave gaps."));
-        panel.Children.Add(Card(chart));
+        var chartCard = Card(chart);
+        panel.Children.Add(chartCard);
         var results = new StackPanel { Spacing = 8 };
         var runs = state.Runs.ToDictionary(r => r.Id);
         void Show(Timeline data)
         {
-            plot.Content = Chart(data, state, runs);
             results.Children.Clear();
+            chartCard.Visibility = ShowIf(data.Series.Length > 0 || metric != null);
             if (data.Series.Length == 0)
             {
-                results.Children.Add(Note("No runs match this filter."));
+                plot.Content = null;
+                results.Children.Add(RustyUi.Empty("\uE721", "No matching runs", "Try another run ID, commit or tool, or press Esc in the filter to clear it."));
                 return;
             }
+            plot.Content = Chart(data, state, runs);
             int offset = offsets[HistoryPage] = Math.Min(offsets[HistoryPage], (data.Series.Length - 1) / 64 * 64);
             var visible = data.Series.Reverse().Skip(offset).Take(64).ToArray();
-            results.Children.Add(Table("Build history", ["Run", "Revision", "Tool", "Steps", "Overall", "Basis", "Role"], [2, 1.4, 1.2, .7, 1, 1.4, 1],
+            results.Children.Add(Table(HistoryPage, "Build history",
+            [
+                new("Run", 2), new("Revision", 1.4, CompactUnder: 0), new("Tool", 1.2), new("Steps", .72, true),
+                new("Overall", 1.3, true), new("Basis", 1.4, CompactUnder: 2), new("Role", 1)
+            ],
             visible.Select(p =>
             {
                 var run = runs[p.Id];
@@ -331,10 +396,10 @@ public sealed partial class MainWindow
         panel.Children.Add(Search(HistoryPage, "Filter by run ID, commit or tool", Read, Show));
         panel.Children.Add(results);
         Show(trend);
-        panel.Children.Add(Strip(ActionButton("Current steps", () => NavigateAsync(StepsPage)),
+        panel.Children.Add(RustyUi.Toolbar(ActionButton("Current steps", () => NavigateAsync(StepsPage)),
             ActionButton("Compare runs", () => NavigateAsync(ComparePage)), ActionButton("Remove current…", async () =>
             {
-                if (!await ConfirmAsync($"Remove {state.Current}?", "This deletes the selected timing record from preview history only. Export a backup first if needed.", "Remove")) return;
+                if (!await ConfirmAsync($"Remove {state.Current}?", "This deletes the selected timing record from saved history only. Export a backup first if needed.", "Remove")) return;
                 metric = null;
                 await ChangeAsync(new { op = "remove", id = state.Current, confirmed = true });
             })));
@@ -342,7 +407,8 @@ public sealed partial class MainWindow
         AutomationProperties.SetName(name, "New history export name");
         name.TextChanging += (_, _) => backupName = name.Text;
         var export = ActionButton("Export all in…", BackupAsync);
-        panel.Children.Add(Row(Caption("Backup name"), name, Strip(Caption(".json"), export)));
+        var backup = Row(Note("Backup name"), name, Note(".json"));
+        panel.Children.Add(RustyUi.Pair(backup, export, 510, 2.6));
     }
 
     private Task BackupAsync() => WithWriteAsync(async () =>
@@ -361,33 +427,35 @@ public sealed partial class MainWindow
     private FrameworkElement Chart(Timeline trend, History state, IReadOnlyDictionary<string, BuildInfo> runs)
     {
         Point[] points = trend.Series;
-        if (!points.Any(p => p.Ms != null)) return Note("No recorded time for this selection.");
+        if (!points.Any(p => p.Ms != null)) return RustyUi.Inset(Note("No recorded time for this selection. Missing measurements are not counted as zero."));
+        const double height = 152, inset = 16, span = height - 2 * inset;
         double peak = points.Max(p => p.Ms ?? 0);
-        var axis = new Canvas { Height = 116, Width = 98, VerticalAlignment = VerticalAlignment.Top };
+        var axis = new Canvas { Height = height, Width = Math.Clamp(trend.Axis.Max(s => s.Length) * 7.5, 68, 144), VerticalAlignment = VerticalAlignment.Top };
         for (int i = 0; i < trend.Axis.Length; i++)
         {
             if (peak == 0 && i != 2) continue;
-            var label = Caption(trend.Axis[i]);
+            var label = RustyUi.Cell(trend.Axis[i], numeric: true, muted: true);
             label.Width = axis.Width;
-            label.TextAlignment = TextAlignment.Right;
-            ToolTipService.SetToolTip(label, trend.Axis[i]);
-            Canvas.SetTop(label, 4 + 45 * i);
+            Canvas.SetTop(label, inset - 8 + span * i / 2);
             axis.Children.Add(label);
         }
-        var canvas = new Canvas { Height = 116, MinWidth = Math.Max(300, points.Length * 24) };
-        var ink = (Brush)Application.Current.Resources["PreviewAccent"];
-        canvas.SizeChanged += (_, _) =>
+        var canvas = new Canvas { Height = height, MinWidth = Math.Max(200, points.Length * 28d) };
+        double X(int index) => points.Length == 1 ? canvas.ActualWidth / 2
+            : inset + Math.Max(0, canvas.ActualWidth - 2 * inset) * index / (points.Length - 1);
+        void Draw()
         {
+            if (canvas.ActualWidth <= 0) return;
+            var ink = TrendInk(canvas);
             canvas.Children.Clear();
-            for (int y = 13; y <= 103; y += 45)
+            for (double y = inset; y <= inset + span; y += span / 2)
                 canvas.Children.Add(new Line { X2 = canvas.ActualWidth, Y1 = y, Y2 = y, Stroke = ink, Opacity = .25, IsHitTestVisible = false });
             (double X, double Y)? prior = null;
             for (int i = 0; i < points.Length; i++)
             {
                 Point point = points[i];
                 if (point.Ms == null) { prior = null; continue; }
-                double x = points.Length == 1 ? canvas.ActualWidth / 2 : 12 + Math.Max(0, canvas.ActualWidth - 24) * i / (points.Length - 1);
-                double y = peak == 0 ? 103 : 103 - 90 * point.Ms.Value / peak;
+                double x = X(i);
+                double y = inset + span - (peak == 0 ? 0 : span * point.Ms.Value / peak);
                 if (prior is { } previous)
                     canvas.Children.Add(new Line { X1 = previous.X, Y1 = previous.Y, X2 = x, Y2 = y, Stroke = ink, StrokeThickness = 2, IsHitTestVisible = false });
                 prior = (x, y);
@@ -395,7 +463,7 @@ public sealed partial class MainWindow
                 double diameter = point.Id == state.Current ? 14 : baseline ? 12 : 8;
                 var button = new Button
                 {
-                    Style = StyleFor("SubtleButtonStyle"), Width = 22, Height = 22, Padding = new(0),
+                    Style = StyleFor("SubtleButtonStyle"), Width = 26, Height = 26, Padding = new(0),
                     Content = new Ellipse { Width = diameter, Height = diameter, Fill = baseline ? null : ink, Stroke = ink, StrokeThickness = 2 }
                 };
                 var run = runs[point.Id];
@@ -405,29 +473,47 @@ public sealed partial class MainWindow
                 ToolTipService.SetToolTip(button, caption);
                 AutomationProperties.SetName(button, caption);
                 button.Click += async (_, _) => await GuardAsync(() => SelectAsync(point.Id));
-                Canvas.SetLeft(button, x - 11);
-                Canvas.SetTop(button, y - 11);
+                Canvas.SetLeft(button, x - 13);
+                Canvas.SetTop(button, y - 13);
+                Canvas.SetZIndex(button, 1);
                 canvas.Children.Add(button);
             }
+        }
+        canvas.SizeChanged += (_, _) => Draw();
+        canvas.ActualThemeChanged += (_, _) => Draw();
+        var scroll = new ScrollViewer
+        {
+            Content = canvas, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollMode = ScrollMode.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
         };
-        var scroll = new ScrollViewer { Content = canvas, HorizontalScrollMode = ScrollMode.Enabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Auto, VerticalScrollMode = ScrollMode.Disabled };
+        AutomationProperties.SetName(scroll, "Imported timings, oldest to newest");
+        scroll.SizeChanged += (_, e) => canvas.Width = Math.Max(canvas.MinWidth, e.NewSize.Width);
         scroll.Loaded += (_, _) =>
         {
             int index = Array.FindIndex(points, p => p.Id == state.Current);
             if (index >= 0 && points.Length > 1 && scroll.ScrollableWidth > 0)
-            {
-                double x = 12 + (canvas.ActualWidth - 24) * index / (points.Length - 1);
-                scroll.ChangeView(Math.Clamp(x - scroll.ViewportWidth / 2, 0, scroll.ScrollableWidth), null, null, true);
-            }
+                scroll.ChangeView(Math.Clamp(X(index) - scroll.ViewportWidth / 2, 0, scroll.ScrollableWidth), null, null, true);
         };
-        return Columns((0, axis), (1, scroll));
+        var chart = RustyUi.Cells((axis, 1), (scroll, 1));
+        chart.ColumnDefinitions[0].Width = GridLength.Auto;
+        return chart;
+    }
+
+    private static Brush TrendInk(FrameworkElement plot)
+    {
+        string theme = new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast ? "HighContrast"
+            : plot.ActualTheme == ElementTheme.Light ? "Light" : "Default";
+        foreach (var resources in Application.Current.Resources.MergedDictionaries)
+            if (resources.ThemeDictionaries.TryGetValue(theme, out var dictionary) && dictionary is ResourceDictionary colors &&
+                colors.TryGetValue("PreviewAccent", out var accent) && accent is Brush brush) return brush;
+        return (Brush)Application.Current.Resources["PreviewAccent"];
     }
 
     private async Task ShowComparisonAsync(StackPanel panel, History state)
     {
         Task<Diff> Read() => ReadReportAsync<Diff>(new { op = "compare", impact, regressions = onlyRegressions, offset = offsets[ComparePage], query = queries[ComparePage] });
         var diff = await Read();
-        panel.Children.Add(TotalCards(diff.Totals));
+        panel.Children.Add(TotalCards(state, diff.Totals));
         var percent = new NumberBox { Header = "Increase (%)", Value = draftPercent ?? state.Percent, Minimum = 0, Maximum = 10000 };
         var absolute = new NumberBox { Header = "Increase (ms)", Value = draftMs ?? state.MinMs, Minimum = 0, Maximum = 86400000 };
         percent.ValueChanged += (_, _) => draftPercent = percent.Value == state.Percent ? null : percent.Value;
@@ -438,34 +524,46 @@ public sealed partial class MainWindow
             return ChangeAsync(new { op = "settings", unit = state.Unit, percent = percent.Value, minMs = absolute.Value }, appliedGates: true);
         }, true);
         var reset = ActionButton("Reset", () => ChangeAsync(new { op = "resetGates" }, appliedGates: true));
-        apply.VerticalAlignment = reset.VerticalAlignment = VerticalAlignment.Bottom;
-        panel.Children.Add(Columns((1, percent), (1, absolute), (0, apply), (0, reset)));
-        var before = state.Runs.First(run => run.Id == state.Baseline);
-        var now = state.Runs.First(run => run.Id == state.Current);
-        var summary = new StackPanel { Spacing = 6, Children =
+        var gates = new StackPanel { Spacing = 8, Children =
         {
-            Heading($"{diff.Regressions:N0} step regressions  ·  ≥ {state.Percent:G}% and ≥ {state.MinMs:G} ms"),
-            Note($"{before.Id}: {before.Source} ({before.Basis})  →  {now.Id}: {now.Source} ({now.Basis})"),
+            Heading("Regression thresholds"),
+            RustyUi.Tiles(new FrameworkElement[] { percent, absolute }, 134, 2),
+            RustyUi.Toolbar(apply, reset)
+        }};
+        var summary = new StackPanel { Spacing = 8, Children =
+        {
+            Heading(diff.Regressions == 1 ? "1 step regression" : $"{diff.Regressions:N0} step regressions"),
+            Note($"Applied gates: increase ≥ {state.Percent:G}% and ≥ {state.MinMs:G} ms"),
             Note(diff.First ?? "No shared step reached both thresholds.")
         }};
-        if (diff.Mixed) summary.Children.Add(new InfoBar
+        if (diff.FirstStep is string first) summary.Children.Add(ActionButton("Trace first regression", () => TraceAsync(first)));
+        panel.Children.Add(RustyUi.Pair(Card(summary), Card(gates), 715, 1.12));
+        if (diff.Mixed) panel.Children.Add(new InfoBar
         {
             IsOpen = true, IsClosable = false, Severity = InfoBarSeverity.Warning,
             Message = "The tool or timing basis differs. Check whether the totals are comparable."
         });
-        if (diff.FirstStep is string first) summary.Children.Add(ActionButton("Trace first regression", () => TraceAsync(first)));
-        panel.Children.Add(Card(summary));
         var results = new StackPanel { Spacing = 8 };
         void Show(Diff data)
         {
             results.Children.Clear();
-            results.Children.Add(Table("Step changes", ["Step", "Baseline", "Current", "Change", "Relative", "Result", "Start"], [2.2,1,1,1,1,1.3,1],
+            if (data.Count == 0)
+            {
+                results.Children.Add(RustyUi.Empty("\uE721", "No matching steps",
+                    onlyRegressions ? "Clear Regressions only or change the filter to see other changes." :
+                    queries[ComparePage].Length > 0 ? "Edit the search or press Esc in the filter to clear it." : "Neither run contains individual step timings."));
+                return;
+            }
+            results.Children.Add(Table(ComparePage, "Step changes",
+            [
+                new("Step", 2.2), new("Baseline", 1.15, true), new("Current", 1.15, true), new("Change", 1.2, true),
+                new("Relative", 1, true, 3), new("Result", 1.32, CompactUnder: 0), new("Start", 1.12, true)
+            ],
                 data.Rows.Select(row => (row.Name, new[] { row.Name, row.Before, row.Now, row.Delta, row.Percent, row.Status, row.Start })), TraceAsync));
-            results.Children.Add(Pager(ComparePage, data.Rows.Length, data.Count));
+            if (data.Count > 64) results.Children.Add(Pager(ComparePage, data.Rows.Length, data.Count));
         }
-        panel.Children.Add(Search(ComparePage, "Filter step names", Read, Show));
-        var regressions = new CheckBox { Content = "Regressions only", IsChecked = onlyRegressions };
-        var sort = new CheckBox { Content = "Largest impact first", IsChecked = impact };
+        var regressions = new CheckBox { Content = "Regressions only", IsChecked = onlyRegressions, MinWidth = 0 };
+        var sort = new CheckBox { Content = "Largest impact first", IsChecked = impact, MinWidth = 0 };
         async Task Refresh()
         {
             onlyRegressions = regressions.IsChecked == true;
@@ -475,7 +573,8 @@ public sealed partial class MainWindow
         }
         regressions.Click += async (_, _) => await GuardAsync(Refresh);
         sort.Click += async (_, _) => await GuardAsync(Refresh);
-        panel.Children.Add(Strip(regressions, sort));
+        panel.Children.Add(RustyUi.Pair(Search(ComparePage, "Filter step names", Read, Show),
+            RustyUi.Toolbar(regressions, sort), 680, 1.2));
         panel.Children.Add(results);
         Show(diff);
         panel.Children.Add(Note("Select a step to trace its history. Names match exactly. Repeated steps are summed; added and missing steps are not treated as zero."));
@@ -499,9 +598,14 @@ public sealed partial class MainWindow
         });
         var steps = await Read();
         var info = steps.Run;
-        panel.Children.Add(Note($"{info.Source}  ·  {info.Total} ({info.Basis})  ·  {info.Steps:N0} steps"));
-        if (!preview && info.Commit.Length != 0) panel.Children.Add(Note($"Revision: {info.Commit}"));
-        if (info.Steps == 0) { panel.Children.Add(Note("Only an overall duration was reported.")); return; }
+        var revision = Note(!preview && info.Commit.Length != 0 ? $"{info.Basis}  ·  Revision: {info.Commit}" : info.Basis);
+        revision.IsTextSelectionEnabled = true;
+        panel.Children.Add(Row(RustyUi.Badge(info.Source), revision, RustyUi.Cell($"{info.Total}  ·  {info.Steps:N0} steps", numeric: true)));
+        if (info.Steps == 0)
+        {
+            panel.Children.Add(RustyUi.Empty("\uE8FD", "No individual steps", "Only an overall duration was reported. Import a report with step names and durations for a breakdown."));
+            return;
+        }
         panel.Children.Add(Note(info.Basis switch
         {
             "step sum" => "No reported total. The step sum assumes sequential work. Include total_ms when work overlaps.",
@@ -512,16 +616,21 @@ public sealed partial class MainWindow
         var results = new StackPanel { Spacing = 8 };
         void Show(Measurements data)
         {
-            var shares = data.Peak > 0 ? data.Rows.ToDictionary(row => row.Name, row => row.Ms / data.Peak) : null;
-            var table = Table("Recorded steps", ["Step", "Duration", "First start", "Calls"], [4,1.4,1.4,1],
-                data.Rows.Select(row => (row.Name, new[] { row.Name, row.Time, row.Start, row.Calls.ToString("N0") })), TraceAsync, shares);
-            table.IsItemClickEnabled = !preview;
             results.Children.Clear();
+            if (data.Count == 0)
+            {
+                results.Children.Add(RustyUi.Empty("\uE721", "No matching steps", "Try another name or press Esc in the filter to clear it."));
+                return;
+            }
+            var shares = data.Peak > 0 ? data.Rows.ToDictionary(row => row.Name, row => row.Ms / data.Peak) : null;
+            var table = Table(page, "Recorded steps",
+                [new("Step", 4), new("Duration", 1.5, true), new("First start", 1.5, true, 1), new("Calls", .95, true)],
+                data.Rows.Select(row => (row.Name, new[] { row.Name, row.Time, row.Start, row.Calls.ToString("N0") })),
+                preview ? null : TraceAsync, shares);
             results.Children.Add(table);
-            results.Children.Add(Pager(page, data.Rows.Length, data.Count));
+            if (data.Count > 64) results.Children.Add(Pager(page, data.Rows.Length, data.Count));
             if (shares != null) results.Children.Add(Note("Bar lengths compare each duration to the longest matching step across all pages."));
         }
-        panel.Children.Add(Search(page, "Filter step names", Read, Show));
         var sort = new CheckBox { Content = "Longest first", IsChecked = preview ? previewLongest : longest };
         sort.Click += async (_, _) => await GuardAsync(async () =>
         {
@@ -530,7 +639,7 @@ public sealed partial class MainWindow
             offsets[page] = 0;
             await RenderAsync(page);
         });
-        panel.Children.Add(sort);
+        panel.Children.Add(RustyUi.Pair(Search(page, "Filter step names", Read, Show), sort, 515, 2.8));
         panel.Children.Add(results);
         Show(steps);
         if (!preview) panel.Children.Add(Note("Select a step to trace its timing across builds."));
