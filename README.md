@@ -133,6 +133,13 @@ History, selected IDs, thresholds, display settings, appearance and a session lo
 
 Use UTF-8 or BOM-marked UTF-16 text. Limits: 16 files per batch, 32 MiB per file, 64 MiB per batch, 1 MiB pasted text, 20,000 step rows per run, 500 saved runs, 100,000 saved steps and 32 MiB of history. Use a performance summary instead of an oversized diagnostic log. Unsupported/localized log lines are skipped; check the preview. Invalid structured records, ambiguous mixed-tool logs and conflicting totals reject the import.
 
+## App updates
+
+**App updates > Check for updates** compares this copy with the latest stable release on GitHub.
+Turn on **Check automatically** for daily checks while the app is open and an in-app notice for each new version.
+Checks are optional and off by default. They request only this app's public release address, never upload
+your files or install anything. Check preferences and results are saved locally.
+
 ## Worksets and offline guide
 
 Open **Worksets** from the sidebar or press **Ctrl+Alt+J**. Search page names,
